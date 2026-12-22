@@ -4,7 +4,9 @@ import { z } from "zod";
 import { ConversationTurnSchema } from "@salvador/shared";
 import { VERTEX_PROJECT, VERTEX_REGION, GEMINI_MODEL } from "../config/vertex.js";
 import { runSafetyPipeline } from "../safety/safetyPipeline.js";
+import { classifyMessage } from "../safety/llmClassifier.js";
 import { getTemplate } from "../safety/templates.js";
+import { resolveMentorReply } from "./mentorSafetyTag.js";
 import { retrieveTopK } from "./ragRetriever.js";
 import { loadPrompt } from "../prompts/loader.js";
 import { createSessionManager } from "../session/sessionManager.js";
@@ -90,9 +92,9 @@ export const mentorChat = onCall(
       frameBreakSuspected: false,
     });
 
-    if (!safetyResult.isSafe && safetyResult.template !== null) {
-      const crisisReply = getTemplate(safetyResult.template);
-      const safetyLayer = safetyResult.layer as "L2" | "L3";
+    // Shared crisis exit: persist both turns, pause the session, return the
+    // fixed template. The client shows the crisis overlay on safe=false.
+    const crisisResponse = async (crisisReply: string, safetyLayer: "L1" | "L2" | "L3") => {
       await Promise.all([
         sessionManager.appendMessage({
           sessionId,
@@ -111,12 +113,11 @@ export const mentorChat = onCall(
         }),
       ]);
       await sessionManager.markCrisisInterrupted(sessionId);
-      return {
-        reply: crisisReply,
-        safe: false,
-        safetyLayer: safetyResult.layer,
-        ragChunksUsed: 0,
-      };
+      return { reply: crisisReply, safe: false, safetyLayer, ragChunksUsed: 0 };
+    };
+
+    if (!safetyResult.isSafe && safetyResult.template !== null) {
+      return crisisResponse(getTemplate(safetyResult.template), safetyResult.layer as "L2" | "L3");
     }
 
     // RAG: embed query → retrieve top-5 chunks from knowledge base
@@ -142,7 +143,16 @@ export const mentorChat = onCall(
     });
 
     const geminiResult = await model.generateContent(userMessage);
-    const reply = extractResponseText(geminiResult);
+
+    // Layer 1: the Mentor flags real distress with [SAFETY:REAL_DISTRESS].
+    // Never show the tag; Layer 2 confirms before pausing the session.
+    const decision = await resolveMentorReply(extractResponseText(geminiResult), () =>
+      classifyMessage({ message: userMessage, lastTurns: conversationHistory, mode: "mentor" }),
+    );
+    if (decision.kind === "distress") {
+      return crisisResponse(getTemplate("REAL_DISTRESS"), "L1");
+    }
+    const reply = decision.content;
 
     // Persist both turns to Firestore for audit trail.
     await Promise.all([
